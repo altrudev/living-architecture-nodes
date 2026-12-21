@@ -142,6 +142,25 @@ Append-only. Do not overwrite past entries.
 """
 
 
+def write_new(target: Path, text: str) -> bool:
+    """Create a new file inside ROOT. Never writes through a symbolic link or replaces a file."""
+    for parent in [target, *target.parents]:
+        if parent == ROOT:
+            break
+        if parent.is_symlink():
+            print(f"skipped {target}: {parent} is a symbolic link")
+            return False
+    if ROOT not in target.resolve().parents:
+        print(f"skipped {target}: outside the project")
+        return False
+    try:
+        with open(target, "x", encoding="utf-8") as handle:  # "x" fails on any existing name, links included
+            handle.write(text)
+    except FileExistsError:
+        return False
+    return True
+
+
 def now_date() -> str:
     return _dt.datetime.now().date().isoformat()
 
@@ -152,6 +171,8 @@ def source_files() -> List[Path]:
     found = []
     for path in ROOT.rglob("*"):
         if any(part in ignored_dirs for part in path.parts):
+            continue
+        if path.is_symlink() or any(p.is_symlink() for p in path.parents if ROOT in p.parents):
             continue
         if path.is_file() and path.suffix in allowed and not path.name.endswith(".node.md"):
             found.append(path)
@@ -165,8 +186,7 @@ def node_path_for(source: Path) -> Path:
 def init_project() -> None:
     for name in ["ARCH.md", "NERVE.md", "CHANGELOG.node.md"]:
         target = ROOT / name
-        if not target.exists():
-            target.write_text(f"# {name}\n\nInitialized by Living Architecture Nodes.\n", encoding="utf-8")
+        if write_new(target, f"# {name}\n\nInitialized by Living Architecture Nodes.\n"):
             print(f"created {target}")
 
     for source in source_files():
@@ -178,8 +198,8 @@ def init_project() -> None:
                 source=rel_source,
                 date=now_date(),
             )
-            node.write_text(content, encoding="utf-8")
-            print(f"created {node}")
+            if write_new(node, content):
+                print(f"created {node}")
 
 
 def check_project() -> int:
@@ -191,6 +211,9 @@ def check_project() -> int:
 
     for source in source_files():
         node = node_path_for(source)
+        if node.is_symlink():
+            problems.append(f"{node.relative_to(ROOT)} is a symbolic link (not read)")
+            continue
         if not node.exists():
             problems.append(f"missing node file for {source.relative_to(ROOT)}")
             continue
@@ -230,7 +253,7 @@ def export_project() -> None:
     }
 
     for node_file in ROOT.rglob("*.node.md"):
-        if ".git" in node_file.parts:
+        if ".git" in node_file.parts or node_file.is_symlink():
             continue
         export["nodes"].append({
             "name": node_file.stem.replace(".node", ""),
@@ -247,7 +270,12 @@ def export_project() -> None:
         })
 
     out_dir = ROOT / "diagnostic-export"
+    if out_dir.is_symlink():
+        raise SystemExit("diagnostic-export is a symbolic link; refusing to write through it")
     out_dir.mkdir(exist_ok=True)
+    for name in ("living-architecture-nodes-export.json", "living-architecture-nodes-summary.md"):
+        if (out_dir / name).is_symlink():
+            raise SystemExit(f"diagnostic-export/{name} is a symbolic link; refusing to write through it")
     json_path = out_dir / "living-architecture-nodes-export.json"
     md_path = out_dir / "living-architecture-nodes-summary.md"
 
