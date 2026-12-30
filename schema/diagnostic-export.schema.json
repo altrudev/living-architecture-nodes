@@ -81,7 +81,8 @@
             "type": "string"
           },
           "health_score": {
-            "type": "number",
+            "description": "null when nobody has given this node a score",
+            "type": ["number", "null"],
             "minimum": 0,
             "maximum": 100
           },

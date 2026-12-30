@@ -15,8 +15,10 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import os
+import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, Iterable, List
 
 
 ROOT = Path.cwd()
@@ -142,19 +144,29 @@ Append-only. Do not overwrite past entries.
 """
 
 
+REQUIRED = ["ARCH.md", "NERVE.md", "CHANGELOG.node.md"]
+EXPORT_DIR = "diagnostic-export"
+# The same defaults as the GitHub Action and the VS Code extension, so all three agree about one project.
+IGNORED_DIRS = {
+    ".git", "node_modules", "dist", "build", "out", "coverage", ".next", ".nuxt", ".turbo", ".cache", "vendor",
+    ".venv", "venv", "__pycache__", ".lan-action", ".lan-vscode", EXPORT_DIR,
+}
+SOURCE_EXTENSIONS = {
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".cs", ".java", ".go", ".rs", ".php", ".rb", ".swift",
+    ".kt", ".kts", ".vue", ".svelte", ".html", ".css", ".yml", ".yaml",
+}
+
+
 def now_date() -> str:
     return _dt.datetime.now().date().isoformat()
 
 
-def source_files() -> List[Path]:
-    ignored_dirs = {".git", "node_modules", "dist", "build", ".venv", "__pycache__"}
-    allowed = {".js", ".ts", ".jsx", ".tsx", ".py", ".html", ".css", ".json"}
+def project_files(root: Path) -> List[Path]:
+    """Every file, relative to the project. Folder names above the project don't count, and links are not followed."""
     found = []
-    for path in ROOT.rglob("*"):
-        if any(part in ignored_dirs for part in path.parts):
-            continue
-        if path.is_file() and path.suffix in allowed and not path.name.endswith(".node.md"):
-            found.append(path)
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+        found += [(Path(folder) / f).relative_to(root) for f in sorted(files) if not (Path(folder) / f).is_symlink()]
     return found
 
 
@@ -162,110 +174,126 @@ def node_path_for(source: Path) -> Path:
     return source.with_name(f"{source.stem}.node.md")
 
 
-def init_project() -> None:
-    for name in ["ARCH.md", "NERVE.md", "CHANGELOG.node.md"]:
-        target = ROOT / name
-        if not target.exists():
-            target.write_text(f"# {name}\n\nInitialized by Living Architecture Nodes.\n", encoding="utf-8")
-            print(f"created {target}")
+def scan(root: Path, extensions: Iterable[str] = SOURCE_EXTENSIONS) -> Dict[str, list]:
+    files = project_files(root)
+    nodes = [f for f in files if f.name.lower().endswith(".node.md") and f.as_posix() != "CHANGELOG.node.md"]
+    sources = [f for f in files if f.suffix.lower() in set(extensions)]
+    known = set(nodes)
+    expected = {node_path_for(s) for s in sources}
+    return {
+        "missing_required": [n for n in REQUIRED if not (root / n).is_file()],
+        "source_files": sources,
+        "node_files": nodes,
+        "missing_nodes": [(s, node_path_for(s)) for s in sources if node_path_for(s) not in known],
+        "orphan_nodes": [n for n in nodes if n not in expected],
+    }
 
-    for source in source_files():
-        node = node_path_for(source)
-        if not node.exists():
-            rel_source = source.relative_to(ROOT).as_posix()
-            content = NODE_TEMPLATE.format(
-                name=source.stem,
-                source=rel_source,
-                date=now_date(),
-            )
-            node.write_text(content, encoding="utf-8")
-            print(f"created {node}")
+
+def create(path: Path, content: str) -> bool:
+    """Never overwrites, and never writes through a link."""
+    try:
+        with open(path, "x", encoding="utf-8") as handle:
+            handle.write(content)
+    except FileExistsError:
+        return False
+    print(f"created {path}")
+    return True
+
+
+def init_project() -> None:
+    for name in REQUIRED:
+        create(ROOT / name, f"# {name}\n\nInitialized by Living Architecture Nodes.\n")
+    for source, node in scan(ROOT)["missing_nodes"]:
+        create(ROOT / node, NODE_TEMPLATE.format(name=source.stem, source=source.as_posix(), date=now_date()))
 
 
 def check_project() -> int:
-    problems = []
-    required = ["ARCH.md", "NERVE.md", "CHANGELOG.node.md"]
-    for name in required:
-        if not (ROOT / name).exists():
-            problems.append(f"missing required file: {name}")
+    found = scan(ROOT)
+    problems = [f"missing required file: {name}" for name in found["missing_required"]]
+    problems += [f"missing node file for {source.as_posix()}" for source, _ in found["missing_nodes"]]
+    drafts = 0
+    for node in found["node_files"]:
+        text = (ROOT / node).read_text(encoding="utf-8-sig", errors="replace")
+        for layer in ("static layer", "dynamic layer", "diagnostic layer"):
+            if not re.search(rf"^#+ {layer}\s*$", text, re.I | re.M):
+                problems.append(f"{node.as_posix()} missing heading: {layer}")
+        drafts += bool(re.search(r"^(- )?TODO\s*$", text, re.M))
 
-    for source in source_files():
-        node = node_path_for(source)
-        if not node.exists():
-            problems.append(f"missing node file for {source.relative_to(ROOT)}")
-            continue
-        text = node.read_text(encoding="utf-8", errors="replace")
-        for heading in ["# Static layer", "# Dynamic layer", "# Diagnostic layer"]:
-            if heading not in text:
-                problems.append(f"{node.relative_to(ROOT)} missing heading: {heading}")
-
+    print(f"{len(found['source_files'])} source file(s), {len(found['node_files'])} node file(s) looked at.")
+    for node in found["orphan_nodes"]:
+        print(f"note: {node.as_posix()} has no source file next to it")
+    if drafts:
+        print(f"note: {drafts} node file(s) still have TODO in them")
     if problems:
         print("Living Architecture Nodes check failed:")
         for problem in problems:
             print(f"- {problem}")
         return 1
-
-    print("Living Architecture Nodes check passed.")
+    print("Living Architecture Nodes check passed. It looks at files and headings, not at whether the text is true.")
     return 0
 
 
+def field(text: str, label: str) -> str:
+    match = re.search(rf"^- {label}:[ \t]*(.*)$", text, re.I | re.M)
+    return match.group(1).strip() if match else ""
+
+
+def node_record(root: Path, node: Path, source: str) -> Dict[str, object]:
+    """What the node file says about itself. What it doesn't say stays null or unknown."""
+    text = (root / node).read_text(encoding="utf-8-sig", errors="replace")
+    score = field(text, "Current health score")
+    dirty = field(text, "Current dirty flag").lower()
+    state = re.search(r"^#+ (?:Current )?stability state\s*\n+([^\n#]+)", text, re.I | re.M)
+    stability = state.group(1).strip(" .").lower() if state else ""
+    return {
+        "name": node.name[: -len(".node.md")],
+        "source": source,
+        "node_file": node.as_posix(),
+        "health_score": float(score) if re.fullmatch(r"\d{1,3}(\.\d+)?", score) and float(score) <= 100 else None,
+        "dirty_status": dirty if dirty in {"clean", "dirty", "at-risk"} else "unknown",
+        "stability": stability if stability in {"stable", "unstable", "under active change"} else "unknown",
+        "diagnostic_summary": "See node file.",
+    }
+
+
 def export_project() -> None:
+    found = scan(ROOT)
+    sources = {node_path_for(s): s.as_posix() for s in reversed(found["source_files"])}
+    nodes = [node_record(ROOT, n, sources.get(n, "")) for n in found["node_files"]]
     export = {
         "protocol": "Living Architecture Nodes",
         "version": "0.1.0",
         "exported_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
-        "project": {
-            "name": ROOT.name,
-        },
-        "nodes": [],
+        "project": {"name": ROOT.name},
+        "nodes": nodes,
         "nerve": {
-            "dirty_nodes": [],
-            "at_risk_nodes": [],
+            "dirty_nodes": [n["node_file"] for n in nodes if n["dirty_status"] == "dirty"],
+            "at_risk_nodes": [n["node_file"] for n in nodes if n["dirty_status"] == "at-risk"],
             "cascade_map": [],
             "cross_node_patterns": [],
             "temporal_patterns": [],
             "likely_culprit_nodes": [],
         },
+        "human_summary": "Scores and flags are copied from the node files. This tool did not check them. "
+                         "Cascades, patterns and likely culprits are not worked out; read NERVE.md.",
         "suggested_investigation_order": ["ARCH.md", "relevant .node.md files", "NERVE.md", "CHANGELOG.node.md"],
     }
-
-    for node_file in ROOT.rglob("*.node.md"):
-        if ".git" in node_file.parts:
-            continue
-        export["nodes"].append({
-            "name": node_file.stem.replace(".node", ""),
-            "source": "",
-            "node_file": node_file.relative_to(ROOT).as_posix(),
-            "health_score": 0,
-            "dirty_status": "unknown",
-            "stability": "unknown",
-            "dependencies": [],
-            "dependents": [],
-            "fragile_points": [],
-            "security_notes": [],
-            "diagnostic_summary": "See node file."
-        })
-
-    out_dir = ROOT / "diagnostic-export"
+    out_dir = ROOT / EXPORT_DIR
+    if out_dir.is_symlink():
+        raise SystemExit(f"{out_dir} is a link; not writing through it")
     out_dir.mkdir(exist_ok=True)
-    json_path = out_dir / "living-architecture-nodes-export.json"
-    md_path = out_dir / "living-architecture-nodes-summary.md"
-
-    json_path.write_text(json.dumps(export, indent=2), encoding="utf-8")
-    md_path.write_text(
-        "# Living Architecture Nodes Diagnostic Summary\n\n"
-        f"- Exported at: {export['exported_at']}\n"
-        f"- Node count: {len(export['nodes'])}\n\n"
-        "## Suggested investigation order\n\n"
-        "1. Read `ARCH.md`.\n"
-        "2. Read relevant `.node.md` files.\n"
-        "3. Consult `NERVE.md`.\n"
-        "4. Review `CHANGELOG.node.md`.\n",
-        encoding="utf-8",
-    )
-
-    print(f"wrote {json_path}")
-    print(f"wrote {md_path}")
+    lines = ["# Living Architecture Nodes Diagnostic Summary", "", f"- Exported at: {export['exported_at']}",
+             f"- Node count: {len(nodes)}", f"- Marked dirty: {len(export['nerve']['dirty_nodes'])}",
+             f"- No score given: {sum(n['health_score'] is None for n in nodes)}", "", export["human_summary"], "",
+             "## Suggested investigation order", "", "1. Read `ARCH.md`.", "2. Read relevant `.node.md` files.",
+             "3. Consult `NERVE.md`.", "4. Review `CHANGELOG.node.md`.", ""]
+    for name, content in (("living-architecture-nodes-export.json", json.dumps(export, indent=2) + "\n"),
+                          ("living-architecture-nodes-summary.md", "\n".join(lines))):
+        target = out_dir / name
+        if target.is_symlink():
+            raise SystemExit(f"{target} is a link; not writing through it")
+        target.write_text(content, encoding="utf-8")
+        print(f"wrote {target}")
 
 
 def main() -> int:
@@ -285,4 +313,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except OSError as problem:
+        raise SystemExit(f"stopped: {problem}")

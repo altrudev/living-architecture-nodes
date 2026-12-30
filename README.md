@@ -49,6 +49,19 @@ On any bug or regression:
 3. Consult `NERVE.md` for cascade and pattern data.
 4. Only then touch source code.
 
+## Try it
+
+`tools/lan.py` needs Python 3.9 or later and nothing else. Copy it into a project and run it from the project's folder:
+
+```text
+python3 tools/lan.py init      make the missing files, never overwriting one
+python3 tools/lan.py check     list missing files and headings; exit code 1 when something is missing
+python3 tools/lan.py export    write diagnostic-export/ for a person or an AI agent
+```
+
+It works on your computer only and sends nothing. It checks that the files are there and have the right parts. It can't
+tell whether what they say is true.
+
 ## Repository contents
 
 ```text
@@ -65,8 +78,12 @@ schema/
   adapter-receipt.schema.json
 adapters/
   README.md
+conformance/
+  scanner/v0.1-cases.json      cases every scanner must agree on
 examples/
   small-web-app/
+tests/
+  test_lan.py                  python3 -m unittest discover -s tests
 tools/
   lan.py
 NOTICE.md
